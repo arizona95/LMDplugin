@@ -4,9 +4,12 @@
 //   login  [--check 1 | --signup 1] [--kit <주소>]          사내 Git 로그인 — check: 저장된 로그인 있나(창 없이) · signup: 가입 페이지를 브라우저로
 //   setup  --kit <주소> [--name <MCP 이름>] [--desc <설명>]   워크스페이스에 mcp-test 설치 + 사내 Git 저장소 연결
 //   check                                                    환경 점검 — 이 PC 에서 MCP 를 띄워 툴 목록을 받고 툴을 부를 수 있는지(setup 끝에도 돈다)
+//                                                            회사 환경 '개발 샌드박스' mxc(윈도우) = 먼저 MXC 안에서 시험용 MCP 로 확인 → 되면 MXC, 안 되면 샌드박스 없이
+//                                                            · 'goose 시험' on = goose 에 점검용 MCP 를 붙여 사내 LLM 이 툴을 부르는지까지
 //   ci     [-m <커밋 메시지>]                                  commit·push → 개발감사(바뀐 파일만 SkillSpector 등) 통과/실패 보고
 //   test   tools | call <툴> [--args <JSON> | --args-file <파일>] [--with-extension <명령>]
 //                                                            검사를 통과한 지금 코드의 MCP 를 띄워 툴 목록 보기 · 툴 하나 불러 결과 보기
+//                                                            (tools 는 'goose 시험' on 이면 그 MCP 를 goose 에 붙여 사내 LLM 이 툴 목록을 보는지도)
 //   wait                                                     뒤에서 도는 시험의 남은 출력·끝을 기다림
 //   deploy                                                   배포감사 요청 — 사내 CI 통과를 기다려 확인한 뒤 그 커밋으로(중앙 검사 → 관리자 승인)
 //   secret set <이름> | list                                 MCP 비밀값 — set: 이 PC 에 입력 창을 띄워 받은 값을 사내 키 저장소(이 저장소 비밀값)에 바로 넣는다
@@ -855,6 +858,8 @@ async function test(a) {
   if (/KIT_RUN_TOKEN/.test((() => { try { return readFileSync(join(KIT, "client", "lib", "server.mjs"), "utf8"); } catch { return ""; } })())) {
     const rt = await kit.call("POST", "/api/devkit/run-token");
     if (rt.data?.token) runEnv.KIT_RUN_TOKEN = rt.data.token;
+    // goose 시험(회사 환경 'goose 시험' on)에 넣을 LLM 게이트웨이 전용 토큰 — mcp-test 가 읽자마자 환경에서 지운다
+    if (rt.data?.llm_token) runEnv.KIT_LLM_TOKEN = rt.data.llm_token;
   }
   const entry = a["with-extension"] || readJson(join(WS, "kit-mcp.json"))?.entry || die("kit-mcp.json 에 entry 가 없습니다");
   say(`MCP 를 이 PC 에서 띄워 ${what === "tools" ? "툴 목록을 받습니다" : `툴 ${tool} 을 부릅니다`} — MCP: ${entry}`);
