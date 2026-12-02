@@ -10,6 +10,9 @@
 //   test   tools | call <툴> [--args <JSON> | --args-file <파일>] [--with-extension <명령>]
 //                                                            검사를 통과한 지금 코드의 MCP 를 띄워 툴 목록 보기 · 툴 하나 불러 결과 보기
 //                                                            (tools 는 'goose 시험' on 이면 그 MCP 를 goose 에 붙여 사내 LLM 이 툴 목록을 보는지도)
+//   sandbox-probe                                            샌드박스 자동감사 — 지금 이 환경이 이미 샌드박스 안인지 볼 신호를 모아 JSON 으로(스크립트 추정 guess 포함)
+//   sandbox-decide inside <종류> | host --why "<근거>"        Claude 가 신호를 읽고 내린 판단을 기록(.kit/sandbox-audit.json) — 회사 환경 mxc + 자동감사 on 일 때
+//                                                            시험이 따른다: inside = MXC 를 시도하지 않고 샌드박스 없이 · host = MXC 시도
 //   wait                                                     뒤에서 도는 시험의 남은 출력·끝을 기다림
 //   deploy                                                   배포감사 요청 — 사내 CI 통과를 기다려 확인한 뒤 그 커밋으로(중앙 검사 → 관리자 승인)
 //   secret set <이름> | list                                 MCP 비밀값 — set: 이 PC 에 입력 창을 띄워 받은 값을 사내 키 저장소(이 저장소 비밀값)에 바로 넣는다
@@ -235,7 +238,8 @@ function saveRecord(code) {
   writeFileSync(file, JSON.stringify(rec, null, 1));
   for (const old of readdirSync(dir).sort().slice(0, -30)) { try { rmSync(join(dir, old)); } catch {} }
   // 툴이 오류를 돌려준 것(isError)만으로 끝난 시험은 개발 중 정상 — 보내지 않는다
-  if ((code === 0 && !weakNew) || (!fail && /isError/.test(text))) return;
+  // 샌드박스 자동감사 판단 요청(KITDEV-SANDBOX-AUDIT)은 실패가 아니다 — 보내지 않는다
+  if ((code === 0 && !weakNew) || (!fail && /isError/.test(text)) || REC.audit) return;
   if (!rec.kit) { process.stdout.write(`(이 실패 기록은 ${file} 에 남겼습니다 — 키트 주소를 아직 몰라 보내지 않았습니다)\n`); return; }
   const r = spawnSync(process.execPath, [SELF_PATH, "_report", file], {encoding: "utf8", timeout: 30000,
     env: {...process.env, KITDEV_NO_RECORD: "1", GCM_INTERACTIVE: "never", GIT_TERMINAL_PROMPT: "0"}});
@@ -628,7 +632,8 @@ async function setup(a) {
 async function envCheck() {
   say("환경 점검 — 이 PC 에서 MCP 를 띄워 툴 목록을 받고 툴을 부를 수 있는지 봅니다");
   // 점검이 끝날 때까지 기다린다 — 줄이 나오는 대로 보여 주고, 출력이 20분(SLOW_MS) 동안 하나도 안 바뀔 때만 멈춘 것으로 보고 끝낸다(출력이 나오면 다시 센다)
-  const c = spawn(process.execPath, [join(KIT, "client", "mcp-test.mjs"), "check"], {cwd: WS, env: {...process.env, KIT_DIR: KIT}, stdio: ["ignore", "pipe", "pipe"], windowsHide: true});
+  // KIT_SANDBOX_AUDIT_ASK — 회사 환경 mxc + 샌드박스 자동감사 on 인데 이 환경의 AI 판단 기록이 없으면 점검이 MXC 전에 멈추고 KIT-SANDBOX-AUDIT 줄을 낸다
+  const c = spawn(process.execPath, [join(KIT, "client", "mcp-test.mjs"), "check"], {cwd: WS, env: {...process.env, KIT_DIR: KIT, KIT_SANDBOX_AUDIT_ASK: "1"}, stdio: ["ignore", "pipe", "pipe"], windowsHide: true});
   let out = "", part = "", last = Date.now(), idle = false;
   const seen = d => {
     last = Date.now(); out += d; part += d;
@@ -646,6 +651,13 @@ async function envCheck() {
   clearInterval(watch);
   if (part.trim()) say(part.replace(/^mcp-test: /, "  "));
   if (idle) die(`환경 점검 출력이 ${SLOW_MS / 60000}분 동안 바뀌지 않아 멈춘 것으로 보고 끝냈습니다 — 마지막 줄: ${out.trim().split(/\r?\n/).pop()}`);
+  const need = /KIT-SANDBOX-AUDIT: (.+)/.exec(out)?.[1];
+  if (need) {
+    REC.audit = true;
+    console.log(`KITDEV-SANDBOX-AUDIT: ${need.trim()} — 개발 환경은 아직 준비되지 않았습니다. sandbox-probe 로 신호를 읽고 이미 샌드박스 안인지 판단해 `
+      + `sandbox-decide inside <종류> | host --why "<근거>" 로 기록한 뒤 check 를 다시 실행하세요`);
+    process.exit(5);
+  }
   if (!/KIT-ENV-OK/.test(out)) die(`환경 점검을 통과하지 못해 개발 환경이 아직 준비되지 않았습니다 — ${/KIT-ENV-FAIL: (.+)/.exec(out)?.[1] || `점검 종료 ${code}`}`);
   say(`KITDEV-STEP ${steps.length}/${steps.length} (100%) 끝`);
   console.log("KITDEV-READY: 개발 환경 점검 통과");
@@ -1081,5 +1093,43 @@ async function check() {
   await envCheck();
 }
 
-const CMDS = {login, secret, setup, check, ci, test, wait: follow, deploy, status, _bg: bg, _report: report};
+// 샌드박스 자동감사 — 신호는 시험 도구(mcp-test)의 lib/sandboxprobe.mjs 가 모은다(시험 때 판단 기록을 맞춰 보는 것도 같은 코드). 판단은 Claude 가 한다
+const PROBE = join(KIT, "sandbox-probe.json"), AUDIT = join(KIT, "sandbox-audit.json");
+async function probeNow() {
+  const f = join(KIT, "client", "lib", "sandboxprobe.mjs");
+  if (!existsSync(f)) {
+    const c = conf();
+    await ensureKit(new Kit(c.public));
+    if (!existsSync(f)) die("이 키트의 시험 도구에 샌드박스 신호 모으기(sandboxprobe)가 없습니다 — 키트를 업데이트해야 합니다");
+  }
+  const r = spawnSync(process.execPath, [f, "--out", PROBE], {cwd: WS, encoding: "utf8", timeout: SLOW_MS, windowsHide: true});
+  if (r.status !== 0) die(`샌드박스 신호를 모으지 못했습니다: ${(r.stderr || r.error?.message || "").trim().slice(0, 400)}`);
+  return JSON.parse(r.stdout);
+}
+async function sandboxProbe() {
+  const p = await probeNow();
+  console.log(JSON.stringify(p, null, 1));
+  const hits = p.signals.filter(x => x.strength !== "info").map(x => `${x.name}=${x.value}`);
+  say(`KITDEV-SANDBOX-PROBE: 스크립트 추정 ${p.guess}${p.kind ? ` (${p.kind})` : ""} · 걸린 신호 ${hits.join(" · ") || "없음"} · 지문 ${p.fingerprint}`);
+  say("신호를 읽고 스스로 판단해 기록하세요: sandbox-decide inside <종류> --why \"<근거>\" | sandbox-decide host --why \"<근거>\" (추정과 다르게 판단하면 근거에 왜 다른지)");
+}
+async function sandboxDecide(a) {
+  const [, decision, kind = ""] = a._;
+  if (!["inside", "host"].includes(decision)) die('사용: sandbox-decide inside <종류> --why "<근거>"  |  sandbox-decide host --why "<근거>"');
+  if (decision === "inside" && !/^[a-z0-9][a-z0-9-]{0,29}$/.test(kind)) die("샌드박스 종류를 영문 소문자로 — 예: srt · codex · mxc · appcontainer · windows-sandbox · docker · kubernetes · bwrap · userns · app-sandbox · other");
+  const why = String(a.why || "").trim();
+  if (why.length < 5) die('판단 근거를 --why "<근거 한 줄>" 로 적어 주세요(어느 신호를 보고 무엇이라 판단했는지)');
+  const seen = readJson(PROBE);
+  if (!seen?.fingerprint || Date.now() - (seen.at || 0) > 3600000) die("먼저 sandbox-probe 로 신호를 읽으세요(1시간 안의 것만 받습니다)");
+  const now = await probeNow();
+  if (now.fingerprint !== seen.fingerprint) die(`읽은 신호(${seen.fingerprint})와 지금 환경(${now.fingerprint})이 다릅니다 — sandbox-probe 를 다시 보고 판단하세요`);
+  const differs = (decision === "inside") !== (now.guess === "sandbox");
+  const rec = {by: "ai", decision, kind: decision === "inside" ? kind : "", why: why.slice(0, 500), guess: now.guess, guess_kind: now.kind || "", differs,
+    fingerprint: now.fingerprint, signals: now.signals.filter(x => x.strength !== "info").map(x => x.name), at: Date.now()};
+  writeFileSync(AUDIT, JSON.stringify(rec, null, 1));
+  say(`KITDEV-SANDBOX-DECIDED: ${decision === "inside" ? `이미 ${kind} 샌드박스 안 — 시험 때 MXC 를 시도하지 않음` : "호스트 — 시험 때 MXC 를 시도"} · 근거 ${rec.why}`
+    + (differs ? ` · 스크립트 추정(${now.guess}${now.kind ? ` ${now.kind}` : ""})과 다르게 판단` : ""));
+}
+
+const CMDS = {login, secret, setup, check, ci, test, wait: follow, deploy, status, "sandbox-probe": sandboxProbe, "sandbox-decide": sandboxDecide, _bg: bg, _report: report};
 (CMDS[a._[0]] || (() => die(`사용: kitdev ${Object.keys(CMDS).join("|")}`, 2)))(a);
